@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snake — built by an AI agent from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #14101a; height: 100%; }
+  body { display: flex; flex-direction: column; align-items: center;
+         font-family: "DejaVu Sans", system-ui, sans-serif; color: #fff; }
+  header { width: 960px; max-width: 96vw; display: flex; justify-content: space-between;
+           align-items: baseline; padding: 18px 4px 8px; }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: 1px; }
+  header h1 b { color: #ff5db1; }
+  #score { font-size: 20px; font-weight: bold; }
+  #score span { color: #ffcf3f; }
+  canvas { background: #14101a; border: 2px solid #2a2133; border-radius: 10px;
+           width: 960px; max-width: 96vw; height: auto; display: block; }
+  footer { width: 960px; max-width: 96vw; padding: 10px 4px; color: #9a8fa8; font-size: 14px; }
+  footer kbd { background: #2a2133; border-radius: 4px; padding: 1px 7px; color: #fff; }
+  #toast { color: #ff5db1; font-weight: bold; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SNAKE <b>· built by an agent</b></h1>
+  <div id="score">SCORE <span id="scoreVal">0</span></div>
+</header>
+<canvas id="game" width="960" height="560"></canvas>
+<footer>
+  <kbd>&larr;</kbd><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&rarr;</kbd> or
+  <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to steer &nbsp;·&nbsp;
+  <kbd>A</kbd> toggles autopilot &nbsp;·&nbsp; <span id="toast"></span>
+</footer>
+<script>
+"use strict";
+/* ------------------------------------------------------------------ *
+ * Snake — a tiny browser game. Pure core, no DOM inside it: the same
+ * functions drive the canvas here and a headless render elsewhere.
+ * Grid 24 x 14, cell 40 px on a 960 x 560 canvas.
+ * ------------------------------------------------------------------ */
+
+// Small seeded RNG so a demo run is reproducible (mulberry32).
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const COLS = 24, ROWS = 14, CELL = 40;
+const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+
+function createGame(seed) {
+  const rng = makeRng(seed);
+  const g = {
+    rng, seed,
+    snake: [{ x: 5, y: 7 }, { x: 4, y: 7 }, { x: 3, y: 7 }, { x: 2, y: 7 }],
+    dir: "right",
+    pendingDir: "right",
+    score: 0,
+    eaten: 0,
+    steps: 0,
+    over: false,
+    justAte: 0,          // frames left of the eat flash
+    food: { x: 0, y: 0 },
+  };
+  placeFood(g);
+  return g;
+}
+
+function occupied(g, x, y, ignoreTail) {
+  const n = g.snake.length - (ignoreTail ? 1 : 0);
+  for (let i = 0; i < n; i++) {
+    if (g.snake[i].x === x && g.snake[i].y === y) return true;
+  }
+  return false;
+}
+
+function placeFood(g) {
+  let x, y, guard = 0;
+  do {
+    x = Math.floor(g.rng() * COLS);
+    y = Math.floor(g.rng() * ROWS);
+    guard++;
+  } while (occupied(g, x, y, false) && guard < 500);
+  g.food = { x, y };
+}
+
+// One tick. Returns "ate" | "ok" | "dead".
+function stepGame(g) {
+  if (g.over) return "dead";
+  const d = DIRS[g.pendingDir];
+  g.dir = g.pendingDir;
+  const head = g.snake[0];
+  const nx = head.x + d[0], ny = head.y + d[1];
+  if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS || occupied(g, nx, ny, true)) {
+    g.over = true;
+    return "dead";
+  }
+  g.snake.unshift({ x: nx, y: ny });
+  g.steps++;
+  if (g.justAte > 0) g.justAte--;
+  if (nx === g.food.x && ny === g.food.y) {
+    g.score += 10;
+    g.eaten++;
+    g.justAte = 6;
+    placeFood(g);
+    return "ate";
+  }
+  g.snake.pop();
+  return "ok";
+}
+
+// Breadth-first search for a path from the head to a target cell,
+// treating the body (minus the moving tail) as walls.
+function bfsPath(g, tx, ty) {
+  const key = (x, y) => y * COLS + x;
+  const prev = new Map();
+  const q = [{ x: g.snake[0].x, y: g.snake[0].y }];
+  prev.set(key(q[0].x, q[0].y), null);
+  while (q.length) {
+    const c = q.shift();
+    if (c.x === tx && c.y === ty) {
+      const path = [];
+      let k = key(tx, ty);
+      while (prev.get(k) !== null) {
+        path.unshift(k);
+        k = prev.get(k);
+      }
+      return path;
+    }
+    for (const name of ["up", "down", "left", "right"]) {
+      const d = DIRS[name];
+      const nx = c.x + d[0], ny = c.y + d[1];
+      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+      if (occupied(g, nx, ny, true)) continue;
+      const k = key(nx, ny);
+      if (prev.has(k)) continue;
+      prev.set(k, key(c.x, c.y));
+      q.push({ x: nx, y: ny });
+    }
+  }
+  return null;
+}
+
+// Autopilot: chase the food; if no route, chase the tail; else stay safe.
+function autoPilot(g) {
+  const head = g.snake[0];
+  let path = bfsPath(g, g.food.x, g.food.y);
+  if (!path) {
+    const tail = g.snake[g.snake.length - 1];
+    path = bfsPath(g, tail.x, tail.y);
+  }
+  if (path && path.length) {
+    const next = path[0];
+    const dx = (next % COLS) - head.x, dy = Math.floor(next / COLS) - head.y;
+    for (const name of ["up", "down", "left", "right"]) {
+      if (DIRS[name][0] === dx && DIRS[name][1] === dy) {
+        g.pendingDir = name;
+        return;
+      }
+    }
+  }
+  // No route at all: pick any move that does not die at once.
+  for (const name of ["up", "down", "left", "right"]) {
+    const d = DIRS[name];
+    const nx = head.x + d[0], ny = head.y + d[1];
+    if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+    if (occupied(g, nx, ny, true)) continue;
+    g.pendingDir = name;
+    return;
+  }
+}
+
+/* ------------------------- browser front-end ------------------------- */
+if (typeof document !== "undefined") {
+  const params = new URLSearchParams(location.search);
+  const seed = Number(params.get("seed") || Date.now() % 2147483647);
+  const demo = params.get("demo") === "1";
+  const g = createGame(seed);
+  const cv = document.getElementById("game");
+  const ctx = cv.getContext("2d");
+  const scoreEl = document.getElementById("scoreVal");
+  const toastEl = document.getElementById("toast");
+  let auto = demo;
+  let last = 0;
+
+  const KEYS = {
+    ArrowUp: "up", KeyW: "up",
+    ArrowDown: "down", KeyS: "down",
+    ArrowLeft: "left", KeyA: "left",
+    ArrowRight: "right", KeyD: "right",
+  };
+  addEventListener("keydown", (e) => {
+    if (e.code === "KeyA" && !e.repeat && !demo) {
+      auto = !auto;
+      toastEl.textContent = auto ? "autopilot ON" : "autopilot OFF";
+      return;
+    }
+    const dir = KEYS[e.code];
+    if (!dir) return;
+    e.preventDefault();
+    const opposite = { up: "down", down: "up", left: "right", right: "left" };
+    if (dir !== opposite[g.dir]) g.pendingDir = dir;
+  });
+
+  function drawGame() {
+    ctx.fillStyle = "#14101a";
+    ctx.fillRect(0, 0, 960, 560);
+    ctx.strokeStyle = "#241b31";
+    ctx.lineWidth = 1;
+    for (let x = 0; x <= COLS; x++) {
+      ctx.beginPath(); ctx.moveTo(x * CELL + 0.5, 0);
+      ctx.lineTo(x * CELL + 0.5, 560); ctx.stroke();
+    }
+    for (let y = 0; y <= ROWS; y++) {
+      ctx.beginPath(); ctx.moveTo(0, y * CELL + 0.5);
+      ctx.lineTo(960, y * CELL + 0.5); ctx.stroke();
+    }
+    // Food: amber circle, flashing white just after being eaten.
+    const fx = g.food.x * CELL + CELL / 2, fy = g.food.y * CELL + CELL / 2;
+    ctx.fillStyle = g.justAte > 0 ? "#ffffff" : "#ffcf3f";
+    ctx.beginPath(); ctx.arc(fx, fy, 14, 0, Math.PI * 2); ctx.fill();
+    // Snake: white body, magenta head.
+    g.snake.forEach((s, i) => {
+      ctx.fillStyle = i === 0 ? "#c41c83" : "#ffffff";
+      const pad = i === 0 ? 2 : 4;
+      ctx.fillRect(s.x * CELL + pad, s.y * CELL + pad, CELL - pad * 2, CELL - pad * 2);
+    });
+    scoreEl.textContent = String(g.score);
+  }
+
+  function tick(ts) {
+    if (ts - last >= 110) {
+      last = ts;
+      if (auto) autoPilot(g);
+      const r = stepGame(g);
+      if (r === "dead") {
+        toastEl.textContent = "game over — score " + g.score + " · reload to play again";
+      }
+      drawGame();
+    }
+    if (!g.over) requestAnimationFrame(tick);
+  }
+  drawGame();
+  if (demo) toastEl.textContent = "autopilot ON — the agent is playing its own game";
+  requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>
